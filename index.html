@@ -1,0 +1,966 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LiveKit WebRTC Tester - Proxy Speaker Detection</title>
+    
+    <!-- Google Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+    
+    <!-- LiveKit Browser SDK -->
+    <script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
+
+    <style>
+        :root {
+            --bg-base: #0a0a0f;
+            --bg-surface: rgba(20, 20, 30, 0.6);
+            --bg-card: rgba(30, 30, 45, 0.4);
+            --border-glow: rgba(99, 102, 241, 0.2);
+            --primary: #6366f1;
+            --primary-hover: #4f46e5;
+            --primary-glow: rgba(99, 102, 241, 0.4);
+            --danger: #ef4444;
+            --danger-hover: #dc2626;
+            --success: #10b981;
+            --text-main: #f3f4f6;
+            --text-muted: #9ca3af;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: 'Outfit', sans-serif;
+            background-color: var(--bg-base);
+            color: var(--text-main);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            overflow-x: hidden;
+            background-image: 
+                radial-gradient(circle at 10% 20%, rgba(99, 102, 241, 0.15) 0%, transparent 40%),
+                radial-gradient(circle at 90% 80%, rgba(16, 185, 129, 0.1) 0%, transparent 40%);
+        }
+
+        .dashboard-container {
+            width: 100%;
+            max-width: 1000px;
+            padding: 2rem;
+            display: flex;
+            flex-direction: column;
+            gap: 2rem;
+        }
+
+        header {
+            text-align: center;
+            margin-bottom: 1rem;
+        }
+
+        h1 {
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 2.5rem;
+            font-weight: 700;
+            letter-spacing: -0.05em;
+            background: linear-gradient(135deg, #a5b4fc 0%, var(--primary) 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            margin-bottom: 0.5rem;
+        }
+
+        header p {
+            color: var(--text-muted);
+            font-size: 1.1rem;
+            font-weight: 300;
+        }
+
+        .glass-card {
+            background: var(--bg-surface);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border: 1px solid rgba(255, 255, 255, 0.05);
+            border-radius: 24px;
+            box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37);
+            padding: 2.5rem;
+            transition: border-color 0.3s ease;
+        }
+
+        .glass-card:hover {
+            border-color: var(--border-glow);
+        }
+
+        .setup-section {
+            display: flex;
+            flex-direction: column;
+            gap: 1.5rem;
+        }
+
+        .form-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 1.5rem;
+        }
+
+        @media (max-width: 768px) {
+            .form-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .form-group {
+            display: flex;
+            flex-direction: column;
+            gap: 0.5rem;
+        }
+
+        label {
+            font-size: 0.9rem;
+            font-weight: 600;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        input {
+            background: rgba(0, 0, 0, 0.3);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 12px;
+            padding: 1rem 1.2rem;
+            color: var(--text-main);
+            font-size: 1rem;
+            outline: none;
+            transition: all 0.3s ease;
+            font-family: inherit;
+        }
+
+        input:focus {
+            border-color: var(--primary);
+            box-shadow: 0 0 12px var(--primary-glow);
+            background: rgba(0, 0, 0, 0.5);
+        }
+
+        .btn {
+            background: var(--primary);
+            color: white;
+            border: none;
+            border-radius: 12px;
+            padding: 1rem 2rem;
+            font-size: 1.05rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 0.5rem;
+            box-shadow: 0 4px 14px 0 var(--primary-glow);
+            font-family: inherit;
+        }
+
+        .btn:hover {
+            background: var(--primary-hover);
+            transform: translateY(-2px);
+            box-shadow: 0 6px 20px 0 var(--primary-glow);
+        }
+
+        .btn:active {
+            transform: translateY(0);
+        }
+
+        .btn-danger {
+            background: var(--danger);
+            box-shadow: 0 4px 14px 0 rgba(239, 68, 68, 0.4);
+        }
+
+        .btn-danger:hover {
+            background: var(--danger-hover);
+            box-shadow: 0 6px 20px 0 rgba(239, 68, 68, 0.4);
+        }
+
+        /* Call Session UI */
+        .session-section {
+            display: none;
+            flex-direction: column;
+            gap: 2rem;
+        }
+
+        .session-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+            padding-bottom: 1rem;
+        }
+
+        .room-badge {
+            background: rgba(99, 102, 241, 0.15);
+            border: 1px solid var(--primary);
+            color: #a5b4fc;
+            padding: 0.4rem 1rem;
+            border-radius: 50px;
+            font-weight: 500;
+            font-size: 0.9rem;
+        }
+
+        .media-layout {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 2rem;
+        }
+
+        @media (max-width: 768px) {
+            .media-layout {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .video-wrapper {
+            background: rgba(0, 0, 0, 0.4);
+            border-radius: 20px;
+            overflow: hidden;
+            aspect-ratio: 16/9;
+            position: relative;
+            border: 1px solid rgba(255, 255, 255, 0.05);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .video-wrapper video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+
+        .video-wrapper.placeholder::before {
+            content: "Camera Off";
+            color: var(--text-muted);
+            font-size: 1.1rem;
+        }
+
+        .label-overlay {
+            position: absolute;
+            bottom: 1rem;
+            left: 1rem;
+            background: rgba(0, 0, 0, 0.6);
+            backdrop-filter: blur(4px);
+            padding: 0.4rem 0.8rem;
+            border-radius: 8px;
+            font-size: 0.85rem;
+            font-weight: 500;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            z-index: 10;
+        }
+
+        .vad-badge {
+            position: absolute;
+            top: 1rem;
+            right: 1rem;
+            background: rgba(239, 68, 68, 0.2);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+            padding: 0.4rem 0.8rem;
+            border-radius: 8px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            border: 1px solid rgba(239, 68, 68, 0.4);
+            color: #fca5a5;
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+            z-index: 10;
+        }
+
+        .vad-badge.speaking {
+            background: rgba(16, 185, 129, 0.25);
+            border-color: rgba(16, 185, 129, 0.5);
+            color: #a7f3d0;
+            box-shadow: 0 0 15px rgba(16, 185, 129, 0.4);
+        }
+
+        .mouth-badge {
+            position: absolute;
+            top: 1rem;
+            left: 1rem;
+            background: rgba(30, 30, 45, 0.6);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+            padding: 0.4rem 0.8rem;
+            border-radius: 8px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            color: var(--text-muted);
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+            z-index: 10;
+        }
+
+        .mouth-badge.open {
+            background: rgba(52, 211, 153, 0.25);
+            border-color: rgba(52, 211, 153, 0.5);
+            color: #a7f3d0;
+            box-shadow: 0 0 15px rgba(52, 211, 153, 0.4);
+        }
+
+        .mouth-badge.closed {
+            background: rgba(99, 102, 241, 0.2);
+            border-color: rgba(99, 102, 241, 0.4);
+            color: #c7d2fe;
+            box-shadow: 0 0 10px rgba(99, 102, 241, 0.2);
+        }
+
+        .proxy-alert-banner {
+            position: absolute;
+            bottom: 3.5rem;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(239, 68, 68, 0.85);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            border: 2px solid #ef4444;
+            color: white;
+            padding: 0.6rem 1.2rem;
+            border-radius: 10px;
+            font-size: 0.95rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            box-shadow: 0 0 20px rgba(239, 68, 68, 0.6);
+            z-index: 20;
+            display: none;
+            align-items: center;
+            gap: 0.5rem;
+            animation: alert-pulse 1s infinite alternate;
+        }
+
+        @keyframes alert-pulse {
+            0% { transform: translateX(-50%) scale(0.95); opacity: 0.85; }
+            100% { transform: translateX(-50%) scale(1.03); opacity: 1; }
+        }
+
+        .video-wrapper.alert-flashing {
+            border-color: #ef4444 !important;
+            animation: border-flash 0.5s infinite alternate !important;
+        }
+
+        @keyframes border-flash {
+            0% { box-shadow: 0 0 8px rgba(239, 68, 68, 0.2); }
+            100% { box-shadow: 0 0 25px rgba(239, 68, 68, 0.8); }
+        }
+
+        .rhythm-alert-banner {
+            position: absolute;
+            bottom: 3.5rem;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(245, 158, 11, 0.85); /* Amber orange */
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            border: 2px solid #f59e0b;
+            color: white;
+            padding: 0.6rem 1.2rem;
+            border-radius: 10px;
+            font-size: 0.95rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            box-shadow: 0 0 20px rgba(245, 158, 11, 0.6);
+            z-index: 20;
+            display: none;
+            align-items: center;
+            gap: 0.5rem;
+            animation: alert-pulse 1s infinite alternate;
+        }
+
+        .rhythm-stats-badge {
+            position: absolute;
+            top: 1rem;
+            left: 8.5rem;
+            background: rgba(30, 30, 45, 0.6);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+            padding: 0.4rem 0.8rem;
+            border-radius: 8px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            color: var(--text-muted);
+            transition: all 0.3s ease;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+            z-index: 10;
+        }
+
+        .video-wrapper.rhythm-flashing {
+            border-color: #f59e0b !important;
+            animation: rhythm-border-flash 0.5s infinite alternate !important;
+        }
+
+        @keyframes rhythm-border-flash {
+            0% { box-shadow: 0 0 8px rgba(245, 158, 11, 0.2); }
+            100% { box-shadow: 0 0 25px rgba(245, 158, 11, 0.8); }
+        }
+
+        .controls-toolbar {
+            display: flex;
+            justify-content: center;
+            gap: 1rem;
+            margin-top: 1.5rem;
+        }
+
+        .circle-btn {
+            width: 54px;
+            height: 54px;
+            border-radius: 50%;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            background: var(--bg-card);
+            color: var(--text-main);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            box-shadow: 0 4px 10px rgba(0, 0, 0, 0.2);
+        }
+
+        .circle-btn:hover {
+            background: rgba(255, 255, 255, 0.1);
+            transform: scale(1.05);
+        }
+
+        .circle-btn.muted {
+            background: var(--danger);
+            color: white;
+            border-color: var(--danger);
+        }
+
+        .circle-btn.muted:hover {
+            background: var(--danger-hover);
+        }
+
+        /* Volume Bar */
+        .volume-container {
+            width: 100%;
+            background: rgba(0, 0, 0, 0.3);
+            height: 8px;
+            border-radius: 10px;
+            overflow: hidden;
+            margin-top: 1rem;
+        }
+
+        .volume-bar {
+            height: 100%;
+            width: 0%;
+            background: linear-gradient(90deg, var(--success) 0%, var(--primary) 100%);
+            transition: width 0.1s ease;
+        }
+
+        .status-indicator {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            font-size: 0.95rem;
+            font-weight: 500;
+        }
+
+        .status-dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background-color: var(--text-muted);
+        }
+
+        .status-dot.connected {
+            background-color: var(--success);
+            box-shadow: 0 0 8px var(--success);
+            animation: pulse 1.5s infinite;
+        }
+
+        @keyframes pulse {
+            0% { transform: scale(1); opacity: 1; }
+            50% { transform: scale(1.2); opacity: 0.6; }
+            100% { transform: scale(1); opacity: 1; }
+        }
+    </style>
+</head>
+<body>
+
+    <div class="dashboard-container">
+        <header>
+            <h1>Proxy Speaker Tester</h1>
+            <p>Step 1: Voice Activity & WebRTC Stream Validation</p>
+        </header>
+
+        <!-- Configuration Card -->
+        <div id="setup-card" class="glass-card">
+            <div class="setup-section">
+                <div class="form-grid">
+                    <div class="form-group">
+                        <label for="identity-input">Your Name</label>
+                        <input type="text" id="identity-input" placeholder="Enter username (e.g. ChromeUser)" value="tester-user">
+                    </div>
+                    <div class="form-group">
+                        <label for="room-input">Room Name</label>
+                        <input type="text" id="room-input" placeholder="Enter room name" value="default-room">
+                    </div>
+                </div>
+                <button id="connect-btn" class="btn" onclick="connectToRoom()">
+                    <span>Connect & Start Stream</span>
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M10 14L21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Live Call Dashboard -->
+        <div id="call-card" class="glass-card session-section">
+            <div class="session-header">
+                <div class="status-indicator">
+                    <div id="status-dot" class="status-dot"></div>
+                    <span id="status-text">Connecting...</span>
+                </div>
+                <div id="agent-status" class="room-badge" style="background: rgba(239, 68, 68, 0.15); border-color: var(--danger); color: #fca5a5;">VAD Agent: OFFLINE</div>
+                <div id="room-badge" class="room-badge">default-room</div>
+            </div>
+
+            <div class="media-layout">
+                <!-- Local Media Box -->
+                <div>
+                    <div id="local-video" class="video-wrapper placeholder">
+                        <div class="label-overlay">You (Local)</div>
+                        <div id="vad-badge" class="vad-badge">VAD: SILENT</div>
+                        <div id="mouth-badge" class="mouth-badge">Mouth: ---</div>
+                        <div id="rhythm-stats-badge" class="rhythm-stats-badge">Sync: ---</div>
+                        <div id="proxy-alert-banner" class="proxy-alert-banner">
+                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                            <span>Proxy Speaker Detected!</span>
+                        </div>
+                        <div id="rhythm-alert-banner" class="rhythm-alert-banner">
+                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+                            <span id="rhythm-alert-text">Rhythm Mismatch Detected!</span>
+                        </div>
+                    </div>
+                    <div class="form-group" style="margin-top: 1rem;">
+                        <label>Microphone Volume Meter</label>
+                        <div class="volume-container">
+                            <div id="volume-bar" class="volume-bar"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Remote Media Box (To check sync / other users) -->
+                <div>
+                    <div id="remote-media-container" class="video-wrapper placeholder">
+                        <div class="label-overlay">Remote Participant</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- WebRTC Controls -->
+            <div class="controls-toolbar">
+                <button id="mic-btn" class="circle-btn" onclick="toggleMicrophone()" title="Toggle Mic">
+                    <svg id="mic-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                </button>
+                <button id="cam-btn" class="circle-btn" onclick="toggleCamera()" title="Toggle Camera">
+                    <svg id="cam-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                </button>
+                <button class="circle-btn muted" onclick="disconnectFromRoom()" title="Leave Room" style="background-color: var(--danger); border-color: var(--danger);">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a1 1 0 0 1 1-.24 10 10 0 0 0 3.29.54 1 1 0 0 1 1 1v3.9a1 1 0 0 1-1 1A16 16 0 0 1 3 6.09a1 1 0 0 1 1-1h3.9a1 1 0 0 1 1 1 10 10 0 0 0 .54 3.29 1 1 0 0 1-.25 1z"/></svg>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let currentRoom = null;
+        let isMicEnabled = true;
+        let isCamEnabled = true;
+        let localAudioTrack = null;
+        let localVideoTrack = null;
+        let audioInterval = null;
+
+        async function connectToRoom() {
+            const identity = document.getElementById("identity-input").value.trim();
+            const roomName = document.getElementById("room-input").value.trim();
+
+            if (!identity || !roomName) {
+                alert("Please enter both Your Name and Room Name.");
+                return;
+            }
+
+            // UI Transitions
+            document.getElementById("setup-card").style.display = "none";
+            document.getElementById("call-card").style.display = "flex";
+            document.getElementById("status-text").innerText = "Requesting access token...";
+            document.getElementById("room-badge").innerText = roomName;
+
+            try {
+                // Fetch token from backend API
+                const response = await fetch("/api/token", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ room: roomName, identity: identity })
+                });
+
+                if (!response.ok) {
+                    throw new Error("Failed to retrieve token from Flask server.");
+                }
+
+                const data = await response.json();
+                document.getElementById("status-text").innerText = "Connecting to LiveKit Cloud...";
+
+                // Initialize LiveKit Room
+                currentRoom = new LivekitClient.Room({
+                    adaptiveStream: true,
+                    dynacast: true,
+                });
+
+                // Attach room events
+                currentRoom
+                    .on(LivekitClient.RoomEvent.TrackSubscribed, handleTrackSubscribed)
+                    .on(LivekitClient.RoomEvent.TrackUnsubscribed, handleTrackUnsubscribed)
+                    .on(LivekitClient.RoomEvent.Disconnected, handleRoomDisconnected)
+                    .on(LivekitClient.RoomEvent.ParticipantConnected, updateAgentStatus)
+                    .on(LivekitClient.RoomEvent.ParticipantDisconnected, updateAgentStatus);
+
+                // Listen to VAD data packets from Python Agent
+                currentRoom.on(LivekitClient.RoomEvent.DataReceived, (payload, participant, kind, topic) => {
+                    const text = new TextDecoder().decode(payload);
+                    if (topic === "vad") {
+                        const vadBadge = document.getElementById("vad-badge");
+                        if (vadBadge) {
+                            if (text === "speaking") {
+                                vadBadge.innerText = "VAD: VOICE";
+                                vadBadge.classList.add("speaking");
+                            } else if (text === "silent") {
+                                vadBadge.innerText = "VAD: SILENT";
+                                vadBadge.classList.remove("speaking");
+                            }
+                        }
+                    } else if (topic === "mouth") {
+                        const mouthBadge = document.getElementById("mouth-badge");
+                        if (mouthBadge) {
+                            if (text === "mouth_open") {
+                                mouthBadge.innerText = "Mouth: OPEN";
+                                mouthBadge.className = "mouth-badge open";
+                            } else if (text === "mouth_closed") {
+                                mouthBadge.innerText = "Mouth: CLOSED";
+                                mouthBadge.className = "mouth-badge closed";
+                            } else {
+                                mouthBadge.innerText = "Mouth: ---";
+                                mouthBadge.className = "mouth-badge";
+                            }
+                        }
+                    } else if (topic === "proxy_status") {
+                        const proxyBanner = document.getElementById("proxy-alert-banner");
+                        const localVideo = document.getElementById("local-video");
+                        if (proxyBanner && localVideo) {
+                            if (text === "proxy_alert_on") {
+                                proxyBanner.style.display = "flex";
+                                localVideo.classList.add("alert-flashing");
+                            } else if (text === "proxy_alert_off") {
+                                proxyBanner.style.display = "none";
+                                localVideo.classList.remove("alert-flashing");
+                            }
+                        }
+                    } else if (topic === "rhythm_status") {
+                        const rhythmBanner = document.getElementById("rhythm-alert-banner");
+                        const rhythmText = document.getElementById("rhythm-alert-text");
+                        const rhythmStats = document.getElementById("rhythm-stats-badge");
+                        const localVideo = document.getElementById("local-video");
+                        
+                        if (text.startsWith("rhythm_alert_on")) {
+                            const parts = text.split(":");
+                            const status = parts[1]; // RHYTHM_MISMATCH or SYNC_LAG
+                            const corr = parts[2];
+                            const lag = parts[3];
+                            
+                            if (rhythmStats) {
+                                rhythmStats.innerText = `Sync: R=${corr} L=${lag}ms`;
+                                rhythmStats.style.borderColor = "#f59e0b";
+                                rhythmStats.style.color = "#fef3c7";
+                                rhythmStats.style.background = "rgba(245, 158, 11, 0.25)";
+                            }
+                            if (rhythmBanner && rhythmText) {
+                                rhythmText.innerText = status === "SYNC_LAG" 
+                                    ? `Lip Sync Lag! (${lag}ms)` 
+                                    : "Rhythm Mismatch Detected!";
+                                rhythmBanner.style.display = "flex";
+                            }
+                            if (localVideo) {
+                                localVideo.classList.add("rhythm-flashing");
+                            }
+                        } else if (text === "rhythm_alert_off") {
+                            if (rhythmBanner) rhythmBanner.style.display = "none";
+                            if (localVideo) localVideo.classList.remove("rhythm-flashing");
+                        } else if (text.startsWith("rhythm_stats")) {
+                            const parts = text.split(":");
+                            const status = parts[1];
+                            const corr = parts[2];
+                            const lag = parts[3];
+                            
+                            if (rhythmStats) {
+                                const inAlert = localVideo && localVideo.classList.contains("rhythm-flashing");
+                                if (!inAlert) {
+                                    if (status === "OK") {
+                                        rhythmStats.innerText = `Sync: OK (R=${corr} L=${lag}ms)`;
+                                        rhythmStats.style.borderColor = "rgba(16, 185, 129, 0.4)";
+                                        rhythmStats.style.color = "#a7f3d0";
+                                        rhythmStats.style.background = "rgba(16, 185, 129, 0.15)";
+                                    } else {
+                                        rhythmStats.innerText = `Sync: Warn (R=${corr} L=${lag}ms)`;
+                                        rhythmStats.style.borderColor = "rgba(245, 158, 11, 0.4)";
+                                        rhythmStats.style.color = "#fef3c7";
+                                        rhythmStats.style.background = "rgba(245, 158, 11, 0.15)";
+                                    }
+                                } else {
+                                    rhythmStats.innerText = `Sync: ALERT (R=${corr} L=${lag}ms)`;
+                                    rhythmStats.style.borderColor = "#f59e0b";
+                                    rhythmStats.style.color = "#fef3c7";
+                                    rhythmStats.style.background = "rgba(245, 158, 11, 0.25)";
+                                }
+                            }
+                        }
+                    }
+                });
+
+                // Connect to LiveKit WebRTC server
+                await currentRoom.connect(data.url, data.token);
+
+                // Update VAD Agent Presence
+                updateAgentStatus();
+
+                // Update Status UI
+                document.getElementById("status-dot").classList.add("connected");
+                document.getElementById("status-text").innerText = "CONNECTED | Streaming";
+
+                // Publish microphone gracefully
+                try {
+                    await currentRoom.localParticipant.setMicrophoneEnabled(true);
+                    
+                    // Setup local audio meter
+                    const audioPub = currentRoom.localParticipant.getTrackPublication(LivekitClient.Track.Source.Microphone);
+                    if (audioPub && audioPub.track) {
+                        localAudioTrack = audioPub.track;
+                        startVolumeMonitoring(audioPub.track);
+                    }
+                } catch (e) {
+                    console.warn("Microphone capture failed (possibly in use by another tab):", e);
+                    document.getElementById("status-text").innerText = "CONNECTED | Mic Blocked";
+                }
+
+                // Publish camera gracefully
+                try {
+                    await currentRoom.localParticipant.setCameraEnabled(true);
+                    
+                    // Attach Local Video preview
+                    const videoPub = currentRoom.localParticipant.getTrackPublication(LivekitClient.Track.Source.Camera);
+                    if (videoPub && videoPub.track) {
+                        const videoEl = videoPub.track.attach();
+                        const localVideoBox = document.getElementById("local-video");
+                        localVideoBox.classList.remove("placeholder");
+                        localVideoBox.appendChild(videoEl);
+                        localVideoTrack = videoPub.track;
+                    }
+                } catch (e) {
+                    console.warn("Camera capture failed (possibly in use by another tab):", e);
+                }
+
+            } catch (err) {
+                console.error("Error connecting to LiveKit room:", err);
+                alert("Failed to connect: " + err.message);
+                disconnectFromRoom();
+            }
+        }
+
+        function handleTrackSubscribed(track, publication, participant) {
+            if (track.kind === LivekitClient.Track.Kind.Video) {
+                const videoEl = track.attach();
+                const container = document.getElementById("remote-media-container");
+                container.classList.remove("placeholder");
+                container.innerHTML = `<div class="label-overlay">${participant.identity}</div>`;
+                container.appendChild(videoEl);
+            }
+        }
+
+        function handleTrackUnsubscribed(track, publication, participant) {
+            if (track.kind === LivekitClient.Track.Kind.Video) {
+                track.detach();
+                const container = document.getElementById("remote-media-container");
+                container.classList.add("placeholder");
+                container.innerHTML = `<div class="label-overlay">Remote Participant</div>`;
+            }
+        }
+
+        function handleRoomDisconnected() {
+            cleanupCallUI();
+        }
+
+        function disconnectFromRoom() {
+            if (currentRoom) {
+                currentRoom.disconnect();
+                currentRoom = null;
+            }
+            cleanupCallUI();
+        }
+
+        function cleanupCallUI() {
+            // Stop volume monitoring
+            if (audioInterval) {
+                clearInterval(audioInterval);
+                audioInterval = null;
+            }
+            document.getElementById("volume-bar").style.width = "0%";
+
+            // Clean DOM element previews
+            const localVideoBox = document.getElementById("local-video");
+            localVideoBox.innerHTML = '<div class="label-overlay">You (Local)</div><div id="vad-badge" class="vad-badge">VAD: SILENT</div><div id="mouth-badge" class="mouth-badge">Mouth: ---</div><div id="rhythm-stats-badge" class="rhythm-stats-badge">Sync: ---</div><div id="proxy-alert-banner" class="proxy-alert-banner"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span>Proxy Speaker Detected!</span></div><div id="rhythm-alert-banner" class="rhythm-alert-banner"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg><span id="rhythm-alert-text">Rhythm Mismatch Detected!</span></div>';
+            localVideoBox.className = "video-wrapper placeholder";
+
+            const remoteBox = document.getElementById("remote-media-container");
+            remoteBox.innerHTML = '<div class="label-overlay">Remote Participant</div>';
+            remoteBox.classList.add("placeholder");
+
+            // Reset Agent Status
+            const agentBadge = document.getElementById("agent-status");
+            if (agentBadge) {
+                agentBadge.innerText = "VAD Agent: OFFLINE";
+                agentBadge.style.background = "rgba(239, 68, 68, 0.15)";
+                agentBadge.style.borderColor = "var(--danger)";
+                agentBadge.style.color = "#fca5a5";
+            }
+
+            // UI Transitions
+            document.getElementById("status-dot").classList.remove("connected");
+            document.getElementById("setup-card").style.display = "block";
+            document.getElementById("call-card").style.display = "none";
+
+            isMicEnabled = true;
+            isCamEnabled = true;
+            localAudioTrack = null;
+            localVideoTrack = null;
+
+            document.getElementById("mic-btn").classList.remove("muted");
+            document.getElementById("cam-btn").classList.remove("muted");
+        }
+
+        function updateAgentStatus() {
+            if (!currentRoom) return;
+            const agentPresent = Array.from(currentRoom.remoteParticipants.values())
+                .some(p => p.identity === "proxy-speaker-vad-detector");
+            
+            const badge = document.getElementById("agent-status");
+            if (badge) {
+                if (agentPresent) {
+                    badge.innerText = "VAD Agent: ONLINE";
+                    badge.style.background = "rgba(16, 185, 129, 0.15)";
+                    badge.style.borderColor = "var(--success)";
+                    badge.style.color = "#a7f3d0";
+                } else {
+                    badge.innerText = "VAD Agent: OFFLINE";
+                    badge.style.background = "rgba(239, 68, 68, 0.15)";
+                    badge.style.borderColor = "var(--danger)";
+                    badge.style.color = "#fca5a5";
+                }
+            }
+        }
+
+        async function toggleMicrophone() {
+            if (!currentRoom) return;
+            isMicEnabled = !isMicEnabled;
+            
+            const micBtn = document.getElementById("mic-btn");
+            const micIcon = document.getElementById("mic-icon");
+
+            await currentRoom.localParticipant.setMicrophoneEnabled(isMicEnabled);
+
+            if (isMicEnabled) {
+                micBtn.classList.remove("muted");
+                micIcon.innerHTML = `<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>`;
+                
+                // Restart volume monitoring
+                const audioPub = currentRoom.localParticipant.getTrackPublication(LivekitClient.Track.Source.Microphone);
+                if (audioPub && audioPub.track) {
+                    startVolumeMonitoring(audioPub.track);
+                }
+            } else {
+                micBtn.classList.add("muted");
+                micIcon.innerHTML = `<line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>`;
+                
+                if (audioInterval) {
+                    clearInterval(audioInterval);
+                    audioInterval = null;
+                }
+                document.getElementById("volume-bar").style.width = "0%";
+            }
+        }
+
+        async function toggleCamera() {
+            if (!currentRoom) return;
+            isCamEnabled = !isCamEnabled;
+
+            const camBtn = document.getElementById("cam-btn");
+            const camIcon = document.getElementById("cam-icon");
+            const localVideoBox = document.getElementById("local-video");
+
+            await currentRoom.localParticipant.setCameraEnabled(isCamEnabled);
+
+            if (isCamEnabled) {
+                camBtn.classList.remove("muted");
+                camIcon.innerHTML = `<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>`;
+                localVideoBox.classList.remove("placeholder");
+            } else {
+                camBtn.classList.add("muted");
+                camIcon.innerHTML = `<line x1="1" y1="1" x2="23" y2="23"/><path d="M21 21H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3m3-3h6l2 3h4a2 2 0 0 1 2 2v9.34"/><circle cx="12" cy="13" r="4"/>`;
+                localVideoBox.classList.add("placeholder");
+            }
+        }
+
+        function startVolumeMonitoring(track) {
+            if (audioInterval) clearInterval(audioInterval);
+            
+            // Periodically check the audio volume level
+            audioInterval = setInterval(() => {
+                if (track && typeof track.getVolume === 'function') {
+                    const vol = track.getVolume(); // Returns 0.0 to 1.0
+                    document.getElementById("volume-bar").style.width = `${vol * 100}%`;
+                } else {
+                    // Fallback to media stream parsing if getVolume isn't exposed (SDK version dependent)
+                    if (track && track.mediaStream) {
+                        try {
+                            const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                            const analyser = audioContext.createAnalyser();
+                            const source = audioContext.createMediaStreamSource(track.mediaStream);
+                            source.connect(analyser);
+                            analyser.fftSize = 256;
+                            const bufferLength = analyser.frequencyBinCount;
+                            const dataArray = new Uint8Array(bufferLength);
+                            
+                            clearInterval(audioInterval);
+                            audioInterval = setInterval(() => {
+                                analyser.getByteFrequencyData(dataArray);
+                                let sum = 0;
+                                for (let i = 0; i < bufferLength; i++) {
+                                    sum += dataArray[i];
+                                }
+                                const average = sum / bufferLength;
+                                const volumePercent = Math.min((average / 128) * 100, 100);
+                                document.getElementById("volume-bar").style.width = `${volumePercent}%`;
+                            }, 50);
+                        } catch (e) {
+                            // Suppress fallback errors, default to basic rendering
+                            console.warn("Audio fallback monitoring error:", e);
+                            clearInterval(audioInterval);
+                        }
+                    }
+                }
+            }, 100);
+        }
+    </script>
+</body>
+</html>
