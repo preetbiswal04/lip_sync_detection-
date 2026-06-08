@@ -1,4 +1,5 @@
 import cv2
+# pyrefly: ignore [missing-import]
 import mediapipe as mp
 import numpy as np
 
@@ -13,9 +14,7 @@ face_mesh = mp_face_mesh.FaceMesh(
     min_tracking_confidence=0.5
 )
 
-# ==========================================
-# CAMERA HARDWARE ACQUISITION WITH FALLBACKS
-# ==========================================
+# Try capturing with DirectShow backend (robust on Windows) first, then fallback
 cap = None
 for cam_idx in [0, 1, 2]:
     cap = cv2.VideoCapture(cam_idx)
@@ -157,3 +156,4 @@ while True:
 
 cap.release()
 cv2.destroyAllWindows()
+

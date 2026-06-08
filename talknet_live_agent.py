@@ -1,24 +1,25 @@
+
 import asyncio
 import os
 import sys
 import logging
-import time
 from collections import deque
+
 from dotenv import load_dotenv
 from livekit import api, rtc
 import numpy as np
 import cv2
 
-# Add TalkNet-ASD to sys.path
+# ── TalkNet path injection ────────────────────────────────────────────────────
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 TALKNET_DIR = os.path.join(CURRENT_DIR, "TalkNet-ASD")
 if TALKNET_DIR not in sys.path:
     sys.path.insert(0, TALKNET_DIR)
 
 from talknet_rhythm_detector import TalkNetDetector
-from lip_detection import LipDetector
+from lip_detection import FaceDetector
 
-# Configure logging
+# ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -26,409 +27,649 @@ logging.basicConfig(
 )
 logger = logging.getLogger("livekit-talknet-agent")
 
-# Load environment variables
+# ── Environment ───────────────────────────────────────────────────────────────
 load_dotenv()
-
-LIVEKIT_URL = os.getenv("LIVEKIT_URL") or os.getenv("LIVEKIT_API_URL")
-LIVEKIT_API_KEY = os.getenv("LIVEKIT_API_KEY")
+LIVEKIT_URL        = os.getenv("LIVEKIT_URL") or os.getenv("LIVEKIT_API_URL")
+LIVEKIT_API_KEY    = os.getenv("LIVEKIT_API_KEY")
 LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET")
 
 if not all([LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET]):
     logger.error("Missing LiveKit environment variables in .env!")
     sys.exit(1)
 
-# Global TalkNet Agent Dashboard State
+# ── Tuneable hyper-parameters ─────────────────────────────────────────────────
+TALKNET_EVAL_EVERY_N_FRAMES = 5   
+SYNC_WINDOW_SECONDS = 0.5
+FPS_ESTIMATE = 25       # evaluate TalkNet every N video frames
+MISMATCH_WINDOW_SIZE        = 10         # rolling window for weighted mismatch avg
+MISMATCH_LOW_THRESH         = 0.50       # avg mismatch → LOW alert
+MISMATCH_MED_THRESH         = 0.65       # avg mismatch → MEDIUM alert
+MISMATCH_HIGH_THRESH        = 0.78       # avg mismatch → HIGH alert
+LIP_MOTION_SILENCE_THRESH   = 0.012     # optical-flow score below this = lips still
+LIP_MOTION_WINDOW           = 15         # frames to average lip motion over
+WARMUP_FRAMES               = 50         # ignore alerts for first N video frames
+VAD_ACTIVATE_THRESH         = 0.45       # Silero VAD prob to start speech
+VAD_DEACTIVATE_THRESH       = 0.30       # Silero VAD prob to end speech
+VAD_ACTIVATE_COUNT          = 3          # consecutive chunks above thresh → speaking
+VAD_DEACTIVATE_COUNT        = 25         # consecutive chunks below thresh → silent
+AUDIO_BUFFER_SAMPLES        = 24_000     # 1.5 s at 16 kHz for richer TalkNet window
+VIDEO_BUFFER_FRAMES         = 25         # 1.0 s at 25 fps
+SHOW_UI                     = True      # set True only on headed desktop
+
+# ── Shared state & sliding buffers ────────────────────────────────────────────
 agent_state = {
-    "vad_prob": 0.0,
-    "is_speaking_vad": False,
-    "audio_frames": 0,
-    "face_detected": False,
-    "video_frames": 0,
-    "talknet_score": -99.0,
-    "talknet_prob": 0.0,
-    "talknet_speaking": False,
-    "proxy_alert": False,
-    "status": "CALIBRATING",
-    "participant": "None"
+    "vad_prob":          0.0,
+    "is_speaking_vad":   False,
+    "audio_frames":      0,
+    "face_detected":     False,
+    "video_frames":      0,
+    "talknet_score":     -99.0,
+    "talknet_prob":      0.0,
+    "talknet_speaking":  False,
+    "proxy_alert":       False,
+    "proxy_level":       "NONE",   # NONE / LOW / MEDIUM / HIGH
+    "status":            "CALIBRATING",
+    "participant":       "None",
+    "proxy_alert_pulse": False,
+    "lip_motion_score":  0.0,
 }
 
-# Thread-safe sliding buffers for deep learning sync
-# TalkNet runs inference over the last 1.0 second window
-video_frames_buffer = deque(maxlen=25)       # Grayscale 112x112 crops
-audio_samples_buffer = deque(maxlen=16000)   # Raw audio samples at 16kHz mono
+video_frames_buffer  = deque(maxlen=VIDEO_BUFFER_FRAMES)
+audio_samples_buffer = deque(maxlen=AUDIO_BUFFER_SAMPLES)
 
-# Shared instances
-talknet_detector = None
-lip_detector = None
+talknet_detector: TalkNetDetector = None
+face_detector:    FaceDetector    = None
 
-def update_dashboard():
-    """
-    Renders a real-time console dashboard for the TalkNet active speaker system.
-    """
-    speaking_label = "🎙️ VOICE" if agent_state["is_speaking_vad"] else "🔇 SILENT"
-    face_label = "🟢 FACE DETECTED" if agent_state["face_detected"] else "🔴 NO FACE"
-    
-    # TalkNet metric formatting
+
+# ── Dashboard ─────────────────────────────────────────────────────────────────
+def update_dashboard() -> None:
+    speaking_label = "🎙️ VOICE"  if agent_state["is_speaking_vad"] else "🔇 SILENT"
+    face_label     = "🟢 FACE"   if agent_state["face_detected"]   else "🔴 NO FACE"
+
     if agent_state["face_detected"]:
-        talknet_label = f"🎯 TALKNET: {agent_state['talknet_prob']*100:5.1f}% (Logit: {agent_state['talknet_score']:+4.1f})"
+        talknet_label = (
+            f"🎯 TN:{agent_state['talknet_prob']*100:5.1f}% "
+            f"(logit:{agent_state['talknet_score']:+4.1f}) "
+            f"LIP-Δ:{agent_state['lip_motion_score']:.4f}"
+        )
     else:
-        talknet_label = "🎯 TALKNET: --- % (Logit: ----.-)"
-        
-    # Alert state visualization
-    if agent_state["proxy_alert"]:
-        alert_label = "⚠️⚠️⚠️ PROXY DETECTED! ⚠️⚠️⚠️"
+        talknet_label = "🎯 TN:--- % (logit:---) LIP-Δ:---"
+
+    level = agent_state["proxy_level"]
+    if agent_state.get("proxy_alert_pulse"):
+        alert_label = f"⚠️⚠️⚠️  PROXY {level}!  ⚠️⚠️⚠️"
+    elif level == "HIGH":
+        alert_label = "🔴 PROXY HIGH CONFIDENCE"
+    elif level == "MEDIUM":
+        alert_label = "🟠 PROXY MEDIUM CONFIDENCE"
+    elif level == "LOW":
+        alert_label = "🟡 PROXY SUSPECT (LOW)"
     elif agent_state["face_detected"] and agent_state["talknet_speaking"] and agent_state["is_speaking_vad"]:
-        alert_label = "✅ REAL SPEAKER ACTIVE"
-    elif agent_state["face_detected"] and not agent_state["talknet_speaking"] and agent_state["is_speaking_vad"]:
-        alert_label = "⚠️  PROXY SUSPECT (Lips Still)"
+        alert_label = "✅ REAL SPEAKER"
     else:
         alert_label = "ℹ️  STANDBY"
-        
-    bar_length = int(agent_state["vad_prob"] * 10)
-    bar = "█" * bar_length + "░" * (10 - bar_length)
-    
+
+    bar_len = int(agent_state["vad_prob"] * 10)
+    bar = "█" * bar_len + "░" * (10 - bar_len)
+
     print(
-        f"📊 [VAD: {agent_state['vad_prob']:.2f}] [{bar}] {speaking_label} (A-F: {agent_state['audio_frames']}) | "
-        f"[{face_label}] (V-F: {agent_state['video_frames']}) | "
-        f"{talknet_label} | {alert_label} | Part: '{agent_state['participant']}'",
-        end="\r",
-        flush=True
+        f"📊 VAD:{agent_state['vad_prob']:.2f} [{bar}] {speaking_label} (A:{agent_state['audio_frames']}) | "
+        f"{face_label} (V:{agent_state['video_frames']}) | "
+        f"{talknet_label} | {alert_label} | {agent_state['participant']}",
+        end="\r", flush=True,
     )
 
-async def handle_audio_track(room: rtc.Room, track: rtc.Track, participant: rtc.RemoteParticipant):
+
+# ── Proxy-level classifier ─────────────────────────────────────────────────────
+def classify_proxy_level(
+    mismatch_avg:    float,
+    lip_still:       bool,
+    is_speaking_vad: bool,
+    talknet_speaking: bool,
+) -> str:
     """
-    Decodes remote WebRTC PCM audio, feeds Silero VAD, and loads raw samples to the sliding buffer.
+    Returns NONE / LOW / MEDIUM / HIGH based on fused signal strength.
+    Only fires when VAD confirms speech is present.
+    """
+    if not is_speaking_vad:
+        return "NONE"
+
+    # Both deep-learning and optical-flow agree → strongest signal
+    if mismatch_avg >= MISMATCH_HIGH_THRESH and lip_still:
+        return "HIGH"
+
+    # TalkNet strongly disagrees alone
+    if mismatch_avg >= MISMATCH_HIGH_THRESH:
+        return "MEDIUM"
+
+    # TalkNet moderately disagrees + lips still
+    if mismatch_avg >= MISMATCH_MED_THRESH and lip_still:
+        return "MEDIUM"
+
+    # Either signal alone at medium confidence
+    if mismatch_avg >= MISMATCH_MED_THRESH:
+        return "LOW"
+
+    # Only optical-flow suspect (TalkNet still deciding)
+    if lip_still and not talknet_speaking and mismatch_avg >= MISMATCH_LOW_THRESH:
+        return "LOW"
+
+    return "NONE"
+
+
+# ── Audio track handler ───────────────────────────────────────────────────────
+async def handle_audio_track(
+    room:        rtc.Room,
+    track:       rtc.Track,
+    participant: rtc.RemoteParticipant,
+) -> None:
+    """
+    Decodes PCM, feeds Silero VAD with tightened hysteresis,
+    and loads raw float samples into the shared sliding buffer.
     """
     from livekit.plugins.silero.onnx_model import new_inference_session
 
-    logger.info(f"🎙️ [AUDIO] Subscribing to audio track {track.sid} for participant '{participant.identity}'")
+    logger.info(f"🎙️ [AUDIO] Subscribing → '{participant.identity}'")
     agent_state["participant"] = participant.identity
-    
+
     try:
         sess = new_inference_session(force_cpu=True)
-    except Exception as e:
-        logger.error(f"Failed to load Silero VAD ONNX: {e}")
+    except Exception as exc:
+        logger.error(f"Silero VAD load failed: {exc}")
         return
 
-    context = np.zeros((1, 64), dtype=np.float32)
-    state = np.zeros((2, 1, 128), dtype=np.float32)
-    sr = np.array(16000, dtype=np.int64)
+    # Silero V4 state
+    context = np.zeros((1, 64),    dtype=np.float32)
+    state   = np.zeros((2, 1, 128), dtype=np.float32)
+    sr      = np.array(16_000,     dtype=np.int64)
 
-    is_speaking = False
-    speech_frames_count = 0
-    silence_frames_count = 0
-    activation_threshold = 0.30
-    deactivation_threshold = 0.20
-    
-    audio_buffer = np.array([], dtype=np.float32)
+    is_speaking       = False
+    speech_chunks     = 0
+    silence_chunks    = 0
+    audio_accumulator = np.array([], dtype=np.float32)
 
-    # Automatically downsample to 16kHz mono in C++ layer
-    audio_stream = rtc.AudioStream(track, sample_rate=16000, num_channels=1)
-    frame_count = 0
-    
+    audio_stream = rtc.AudioStream(track, sample_rate=16_000, num_channels=1)
+    frame_count  = 0
+
     try:
         async for event in audio_stream:
-            audio_frame = event.frame
+            frame        = event.frame
             frame_count += 1
             agent_state["audio_frames"] = frame_count
-            
-            # Convert 16-bit PCM buffer to numpy array
-            pcm_data = np.frombuffer(audio_frame.data, dtype=np.int16)
-            
-            # Convert to float32 and apply software pre-amplifier gain boost (2.0x)
-            float_data = (pcm_data.astype(np.float32) / 32768.0) * 2.0
-            float_data = np.clip(float_data, -1.0, 1.0)
-            
-            # Load raw boosted samples to sliding buffer
-            for sample in float_data:
-                audio_samples_buffer.append(sample)
-            
-            # Process Silero VAD in 512-sample chunks
-            audio_buffer = np.concatenate([audio_buffer, float_data])
-            while len(audio_buffer) >= 512:
-                chunk = audio_buffer[:512]
-                audio_buffer = audio_buffer[512:]
-                
-                input_audio = np.concatenate([context[0], chunk]).reshape(1, -1).astype(np.float32)
-                ort_inputs = {"input": input_audio, "state": state, "sr": sr}
-                
-                out, new_state = sess.run(None, ort_inputs)
-                state = new_state.copy()
-                context = input_audio[:, -64:].copy()
-                
+
+            # PCM int16 → float32, light gain boost
+            pcm       = np.frombuffer(frame.data, dtype=np.int16)
+            float_pcm = np.clip((pcm.astype(np.float32) / 32_768.0) * 1.8, -1.0, 1.0)
+
+            # Push to shared sliding buffer
+            audio_samples_buffer.extend(float_pcm.tolist())
+
+            # Accumulate for 512-sample VAD chunks
+            audio_accumulator = np.concatenate([audio_accumulator, float_pcm])
+
+            while len(audio_accumulator) >= 512:
+                chunk             = audio_accumulator[:512]
+                audio_accumulator = audio_accumulator[512:]
+
+                inp = np.concatenate([context[0], chunk]).reshape(1, -1).astype(np.float32)
+                out, new_state = sess.run(None, {"input": inp, "state": state, "sr": sr})
+                state   = new_state.copy()
+                context = inp[:, -64:].copy()
+
                 prob = float(out.item())
                 agent_state["vad_prob"] = prob
-                
-                # Silero VAD state validation logic
-                if prob > activation_threshold:
-                    speech_frames_count += 1
-                    silence_frames_count = 0
-                    if not is_speaking and speech_frames_count >= 3:
-                        is_speaking = True
+
+                # ── Hysteresis VAD logic ──────────────────────────────────────
+                if prob > VAD_ACTIVATE_THRESH:
+                    speech_chunks  += 1
+                    silence_chunks  = 0
+                    if not is_speaking and speech_chunks >= VAD_ACTIVATE_COUNT:
+                        is_speaking                  = True
                         agent_state["is_speaking_vad"] = True
-                        # Broadcast speaking state to browser clients
-                        asyncio.create_task(room.local_participant.publish_data("speaking", topic="vad"))
-                else:
-                    silence_frames_count += 1
-                    speech_frames_count = 0
-                    if is_speaking and silence_frames_count >= 20:
-                        is_speaking = False
+                        asyncio.create_task(
+                            room.local_participant.publish_data("speaking", topic="vad")
+                        )
+                elif prob < VAD_DEACTIVATE_THRESH:
+                    silence_chunks += 1
+                    speech_chunks   = 0
+                    if is_speaking and silence_chunks >= VAD_DEACTIVATE_COUNT:
+                        is_speaking                  = False
                         agent_state["is_speaking_vad"] = False
-                        # Broadcast silent state to browser clients
-                        asyncio.create_task(room.local_participant.publish_data("silent", topic="vad"))
-                        
+                        asyncio.create_task(
+                            room.local_participant.publish_data("silent", topic="vad")
+                        )
+
                 update_dashboard()
-                
+
     except asyncio.CancelledError:
         pass
     finally:
         await audio_stream.aclose()
-        logger.info(f"🎙️ [AUDIO] Stopped VAD/Audio processing for {participant.identity}")
+        logger.info(f"🎙️ [AUDIO] Stopped for '{participant.identity}'")
 
-async def handle_video_track(room: rtc.Room, track: rtc.Track, participant: rtc.RemoteParticipant):
+
+# ── Proxy pulse reset ─────────────────────────────────────────────────────────
+async def reset_proxy_pulse() -> None:
+    await asyncio.sleep(0.4)          # 400 ms visible pulse
+    agent_state["proxy_alert_pulse"] = False
+
+
+# ── Video track handler ───────────────────────────────────────────────────────
+async def handle_video_track(
+    room:        rtc.Room,
+    track:       rtc.Track,
+    participant: rtc.RemoteParticipant,
+) -> None:
     """
-    Subscribes to remote RGB24 video, detects face crops, feeds the sliding buffer,
-    and coordinates CPU TalkNet model evaluation in a separate thread.
+    RGB24 video → face crop → TalkNet + optical-flow fusion → proxy alert.
     """
-    logger.info(f"📹 [VIDEO] Subscribing to video track {track.sid} for participant '{participant.identity}'")
+    logger.info(f"📹 [VIDEO] Subscribing → '{participant.identity}'")
     agent_state["participant"] = participant.identity
-    
-    # Initialize LipDetector
-    global lip_detector, talknet_detector
+
+    global face_detector, talknet_detector
     try:
-        lip_detector = LipDetector(target_size=(112, 112), padding_factor=1.4)
-    except Exception as e:
-        logger.error(f"Failed to initialize LipDetector: {e}")
+        face_detector = FaceDetector(target_size=(112, 112), padding_factor=1.2)
+    except Exception as exc:
+        logger.error(f"FaceDetector init failed: {exc}")
         return
 
-    # Subscribe to RGB24 format directly
     video_stream = rtc.VideoStream(track, format=rtc.VideoBufferType.RGB24)
-    
-    frame_count = 0
-    sustained_mismatch_counter = 0
-    prev_mouth_open = None
-    prev_proxy_alert = False
-    prev_rhythm_alert = False
-    missed_face_frames = 0
-    last_known_crop = None
-    
+
+    # ── Per-track state ───────────────────────────────────────────────────────
+    frame_count         = 0
+    missed_face_frames  = 0
+    last_known_crop     = None
+    prev_mouth_open     = None
+    prev_proxy_level    = "NONE"
+
+    # Rolling mismatch window
+    mismatch_scores: deque = deque(maxlen=MISMATCH_WINDOW_SIZE)
+
+    # Optical-flow lip motion
+    prev_mouth_roi:    np.ndarray | None = None
+    lip_motion_window: deque = deque(maxlen=LIP_MOTION_WINDOW)
+
     try:
         async for event in video_stream:
-            video_frame = event.frame
+            vf           = event.frame
             frame_count += 1
             agent_state["video_frames"] = frame_count
-            
-            # Convert memoryview to RGB image
-            arr = np.frombuffer(video_frame.data, dtype=np.uint8)
-            rgb_img = arr.reshape((video_frame.height, video_frame.width, 3))
-            
-            # Convert to BGR format for OpenCV and MediaPipe
+
+            # ── Decode RGB → BGR ──────────────────────────────────────────────
+            arr     = np.frombuffer(vf.data, dtype=np.uint8)
+            rgb_img = arr.reshape((vf.height, vf.width, 3))
             bgr_img = cv2.cvtColor(rgb_img, cv2.COLOR_RGB2BGR)
-            
-            # Extract 112x112 mouth crop
-            lip_crop = lip_detector.get_lip_crop(bgr_img)
-            
-            if lip_crop is not None:
+
+            # ── Face crop ─────────────────────────────────────────────────────
+            face_crop = face_detector.get_face_crop(bgr_img)
+
+            if SHOW_UI:
+                display_frame = bgr_img.copy()
+
+                status = agent_state["proxy_level"]
+
+                if status == "HIGH":
+                    color = (0, 0, 255)
+                elif status == "MEDIUM":
+                    color = (0, 165, 255)
+                elif status == "LOW":
+                    color = (0, 255, 255)
+                else:
+                    color = (0, 255, 0)
+
+                cv2.putText(
+                    display_frame,
+                    f"VAD: {agent_state['vad_prob']:.2f}",
+                    (20, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    color,
+                    2,
+                )
+
+                cv2.putText(
+                    display_frame,
+                    f"TalkNet: {agent_state['talknet_prob']:.2f}",
+                    (20, 60),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    color,
+                    2,
+                )
+
+                cv2.putText(
+                    display_frame,
+                    f"LipMotion: {agent_state['lip_motion_score']:.4f}",
+                    (20, 90),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    color,
+                    2,
+                )
+
+                cv2.putText(
+                    display_frame,
+                    f"Proxy: {status}",
+                    (20, 120),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    color,
+                    2,
+                )
+
+                speaker_text = (
+                    "REAL SPEAKER"
+                    if agent_state["talknet_speaking"]
+                    else "MISMATCH"
+                )
+
+                cv2.putText(
+                    display_frame,
+                    speaker_text,
+                    (20, 160),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1.0,
+                    color,
+                    3,
+                )
+            logger.info(f"Video frame received: {frame_count}")
+
+
+            cv2.imshow("TalkNet Sync Monitor", display_frame)
+            cv2.waitKey(1)
+
+            if face_crop is not None:
                 agent_state["face_detected"] = True
-                missed_face_frames = 0
-                
-                # Convert to grayscale for TalkNet
-                gray_crop = cv2.cvtColor(lip_crop, cv2.COLOR_BGR2GRAY)
+                missed_face_frames           = 0
+
+                gray_crop = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
                 video_frames_buffer.append(gray_crop)
                 last_known_crop = gray_crop
-                
-                # Check for mouth state changes and publish
-                mouth_open = lip_detector.last_mouth_open
+
+                # ── Mouth open/closed publish ─────────────────────────────────
+                mouth_open = face_detector.last_mouth_open
                 if mouth_open != prev_mouth_open:
                     prev_mouth_open = mouth_open
-                    payload = "mouth_open" if mouth_open else "mouth_closed"
-                    asyncio.create_task(room.local_participant.publish_data(payload, topic="mouth"))
-                
-                # Run TalkNet evaluation every 10 frames to optimize CPU usage
-                # We need a complete 1.0 second sliding window (25 frames and 16,000 samples)
-                if frame_count % 10 == 0 and len(video_frames_buffer) >= 25 and len(audio_samples_buffer) >= 16000:
-                    
-                    # Snapshot the sliding window slices
-                    # Deques are sliced into standard lists
-                    face_frames_slice = list(video_frames_buffer)[-25:]
-                    audio_samples_slice = np.array(list(audio_samples_buffer)[-16000:], dtype=np.float32)
-                    
-                    # Evaluate TalkNet model in a separate thread to prevent blocking the async loop!
-                    talknet_results = await asyncio.to_thread(
-                        talknet_detector.predict, 
-                        face_frames_slice, 
-                        audio_samples_slice
+                    asyncio.create_task(
+                        room.local_participant.publish_data(
+                            "mouth_open" if mouth_open else "mouth_closed",
+                            topic="mouth",
+                        )
                     )
-                    
-                    # Update TalkNet metrics based on the current frame (index 24)
-                    if talknet_results and len(talknet_results["scores"]) > 0:
-                        curr_score = talknet_results["scores"][-1]
-                        curr_prob = talknet_results["probs"][-1]
+
+                # ── Optical-flow lip motion ───────────────────────────────────
+                h, w      = gray_crop.shape
+                mouth_roi = gray_crop[int(h * 0.58): h, int(w * 0.18): int(w * 0.82)]
+
+                if prev_mouth_roi is not None and mouth_roi.shape == prev_mouth_roi.shape:
+                    diff         = cv2.absdiff(mouth_roi, prev_mouth_roi)
+                    motion_score = float(np.mean(diff)) / 255.0
+                    lip_motion_window.append(motion_score)
+                prev_mouth_roi = mouth_roi.copy()
+
+                avg_lip_motion = (
+                    sum(lip_motion_window) / len(lip_motion_window)
+                    if lip_motion_window else 0.0
+                )
+                agent_state["lip_motion_score"] = avg_lip_motion
+                lip_still = (
+                    len(lip_motion_window) >= LIP_MOTION_WINDOW
+                    and avg_lip_motion < LIP_MOTION_SILENCE_THRESH
+                )
+
+                # ── TalkNet inference every N frames ──────────────────────────
+                if (
+                    frame_count % TALKNET_EVAL_EVERY_N_FRAMES == 0
+                    and len(video_frames_buffer)  >= VIDEO_BUFFER_FRAMES
+                    and len(audio_samples_buffer) >= AUDIO_BUFFER_SAMPLES
+                ):
+                    face_slice  = list(video_frames_buffer)[-VIDEO_BUFFER_FRAMES:]
+                    audio_slice = np.array(
+                        list(audio_samples_buffer)[-AUDIO_BUFFER_SAMPLES:],
+                        dtype=np.float32,
+                    )
+
+                    talknet_results = await asyncio.to_thread(
+                        talknet_detector.predict, face_slice, audio_slice
+                    )
+
+                    if talknet_results and talknet_results.get("scores"):
+                        curr_score    = talknet_results["scores"][-1]
+                        curr_prob     = talknet_results["probs"][-1]
                         curr_speaking = talknet_results["speaking"][-1]
-                        
-                        agent_state["talknet_score"] = curr_score
-                        agent_state["talknet_prob"] = curr_prob
+
+                        agent_state["talknet_score"]    = curr_score
+                        agent_state["talknet_prob"]     = curr_prob
                         agent_state["talknet_speaking"] = curr_speaking
-                        
-                        # ----------------------------------------------------
-                        # ADVANCED DEEP LEARNING PROXY SPEAKS ALARM RULES
-                        # ----------------------------------------------------
+
                         is_speaking_vad = agent_state["is_speaking_vad"]
-                        
-                        # If human speech is detected in VAD, but TalkNet says the face is not speaking
+
+                        # ── Build weighted mismatch score ─────────────────────
+                        # Weight = how confident TalkNet is about NOT speaking
                         if is_speaking_vad and not curr_speaking:
-                            sustained_mismatch_counter += 1
+                            mismatch_scores.append(1.0 - curr_prob)
+                        elif is_speaking_vad and curr_speaking:
+                            mismatch_scores.append(0.0)   # clear real-speaker evidence
                         else:
-                            sustained_mismatch_counter = max(0, sustained_mismatch_counter - 1)
-                        
-                        # Trigger alert if active mismatch is sustained for 2 evaluations (~0.6s)
-                        proxy_alert = (sustained_mismatch_counter >= 2)
-                        agent_state["proxy_alert"] = proxy_alert
+                            # VAD silent — decay existing suspicion slowly
+                            mismatch_scores.append(0.0)
+
+                        mismatch_avg = (
+                            sum(mismatch_scores) / len(mismatch_scores)
+                            if mismatch_scores else 0.0
+                        )
+
+                        # ── Skip alerts during warmup ─────────────────────────
+                        if frame_count < WARMUP_FRAMES:
+                            agent_state["status"] = "CALIBRATING"
+                            update_dashboard()
+                            continue
+
                         agent_state["status"] = "ACTIVE"
-                        
-                        # Publish alerts and stats via LiveKit Data Channel
-                        if proxy_alert != prev_proxy_alert:
-                            prev_proxy_alert = proxy_alert
-                            payload = "proxy_alert_on" if proxy_alert else "proxy_alert_off"
-                            asyncio.create_task(room.local_participant.publish_data(payload, topic="proxy_status"))
-                            
-                        if proxy_alert != prev_rhythm_alert:
-                            prev_rhythm_alert = proxy_alert
-                            if proxy_alert:
-                                payload = f"rhythm_alert_on:RHYTHM_MISMATCH:{curr_prob:.2f}:0"
+
+                        # ── Tri-signal fusion ─────────────────────────────────
+                        new_level = classify_proxy_level(
+                            mismatch_avg, lip_still, is_speaking_vad, curr_speaking
+                        )
+
+                        # ── Publish only on level change ──────────────────────
+                        if new_level != prev_proxy_level:
+                            prev_proxy_level         = new_level
+                            agent_state["proxy_level"]  = new_level
+                            agent_state["proxy_alert"]  = new_level != "NONE"
+
+                            if new_level != "NONE":
+                                agent_state["proxy_alert_pulse"] = True
+                                asyncio.create_task(reset_proxy_pulse())
+
+                                asyncio.create_task(
+                                    room.local_participant.publish_data(
+                                        f"proxy_alert_on:{new_level}",
+                                        topic="proxy_status",
+                                    )
+                                )
+                                asyncio.create_task(
+                                    room.local_participant.publish_data(
+                                        f"rhythm_alert_on:RHYTHM_MISMATCH:{curr_prob:.2f}:{new_level}",
+                                        topic="rhythm_status",
+                                    )
+                                )
                             else:
-                                payload = "rhythm_alert_off"
-                            asyncio.create_task(room.local_participant.publish_data(payload, topic="rhythm_status"))
-                        
-                        # Broadcast raw metrics periodically to update the browser UI stats badge
+                                asyncio.create_task(
+                                    room.local_participant.publish_data(
+                                        "proxy_alert_off",
+                                        topic="proxy_status",
+                                    )
+                                )
+                                asyncio.create_task(
+                                    room.local_participant.publish_data(
+                                        "rhythm_alert_off",
+                                        topic="rhythm_status",
+                                    )
+                                )
+
+                        # ── Periodic stats broadcast ──────────────────────────
                         if frame_count % 15 == 0:
-                            status_str = "RHYTHM_MISMATCH" if proxy_alert else "OK"
-                            payload = f"rhythm_stats:{status_str}:{curr_prob:.2f}:0"
-                            asyncio.create_task(room.local_participant.publish_data(payload, topic="rhythm_status"))
+                            status_str = f"RHYTHM_MISMATCH_{new_level}" if new_level != "NONE" else "OK"
+                            asyncio.create_task(
+                                room.local_participant.publish_data(
+                                    f"rhythm_stats:{status_str}:{curr_prob:.2f}:{avg_lip_motion:.4f}",
+                                    topic="rhythm_status",
+                                )
+                            )
+
             else:
+                # ── No face detected ──────────────────────────────────────────
                 missed_face_frames += 1
-                if missed_face_frames > 15:
-                    agent_state["face_detected"] = False
-                    agent_state["talknet_score"] = -99.0
-                    agent_state["talknet_prob"] = 0.0
-                    agent_state["talknet_speaking"] = False
+
+                if missed_face_frames <= 15 and last_known_crop is not None:
+                    # Bridge short tracking drops with last known crop
+                    video_frames_buffer.append(last_known_crop)
+                elif missed_face_frames > 15:
+                    # Full face-loss reset
+                    agent_state.update({
+                        "face_detected":    False,
+                        "talknet_score":    -99.0,
+                        "talknet_prob":     0.0,
+                        "talknet_speaking": False,
+                        "proxy_alert":      False,
+                        "proxy_level":      "NONE",
+                        "lip_motion_score": 0.0,
+                    })
                     video_frames_buffer.clear()
-                    sustained_mismatch_counter = 0
-                    
-                    if agent_state["proxy_alert"]:
-                        agent_state["proxy_alert"] = False
-                        if prev_proxy_alert != False:
-                            prev_proxy_alert = False
-                            asyncio.create_task(room.local_participant.publish_data("proxy_alert_off", topic="proxy_status"))
-                            
-                    if agent_state.get("rhythm_alert", False) or prev_rhythm_alert:
-                        prev_rhythm_alert = False
-                        asyncio.create_task(room.local_participant.publish_data("rhythm_alert_off", topic="rhythm_status"))
-                            
+                    mismatch_scores.clear()
+                    lip_motion_window.clear()
+                    prev_mouth_roi = None
+
+                    if prev_proxy_level != "NONE":
+                        prev_proxy_level = "NONE"
+                        asyncio.create_task(
+                            room.local_participant.publish_data(
+                                "proxy_alert_off", topic="proxy_status"
+                            )
+                        )
+                        asyncio.create_task(
+                            room.local_participant.publish_data(
+                                "rhythm_alert_off", topic="rhythm_status"
+                            )
+                        )
+
                     if prev_mouth_open is not None:
                         prev_mouth_open = None
-                        asyncio.create_task(room.local_participant.publish_data("mouth_none", topic="mouth"))
-                else:
-                    # Pad with last known crop to bridge temporary tracking drops
-                    if last_known_crop is not None:
-                        video_frames_buffer.append(last_known_crop)
-                        
+                        asyncio.create_task(
+                            room.local_participant.publish_data(
+                                "mouth_none", topic="mouth"
+                            )
+                        )
+
             update_dashboard()
-            
+
     except asyncio.CancelledError:
         pass
-    except Exception as e:
-        logger.error(f"Error in video track processing: {e}")
+    except Exception as exc:
+        logger.error(f"Video track error: {exc}", exc_info=True)
     finally:
         await video_stream.aclose()
-        logger.info(f"📹 [VIDEO] Stopped Face/Video processing for {participant.identity}")
+        logger.info(f"📹 [VIDEO] Stopped for '{participant.identity}'")
 
-async def main():
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+async def main() -> None:
     room_name = sys.argv[1] if len(sys.argv) > 1 else "preet6907"
 
-    logger.info("====================================================")
-    logger.info("   Standalone TalkNet-ASD LiveKit Agent (Stage 6)   ")
-    logger.info("====================================================")
-    logger.info(f"Target Room: {room_name}")
-    logger.info(f"Server URL:  {LIVEKIT_URL}")
-    logger.info(f"API Key:     ...{LIVEKIT_API_KEY[-4:] if LIVEKIT_API_KEY else 'None'}")
-    logger.info(f"API Secret:  ...{LIVEKIT_API_SECRET[-4:] if LIVEKIT_API_SECRET else 'None'}")
-    logger.info("====================================================")
+    logger.info("=" * 52)
+    logger.info("  TalkNet-ASD LiveKit Agent — High-Accuracy Build  ")
+    logger.info("=" * 52)
+    logger.info(f"Room:       {room_name}")
+    logger.info(f"Server:     {LIVEKIT_URL}")
+    logger.info(f"API Key:    ...{LIVEKIT_API_KEY[-4:]  if LIVEKIT_API_KEY    else 'None'}")
+    logger.info(f"API Secret: ...{LIVEKIT_API_SECRET[-4:] if LIVEKIT_API_SECRET else 'None'}")
+    logger.info("=" * 52)
 
-    # Initialize TalkNet Detector wrapper
     global talknet_detector
     try:
         talknet_detector = TalkNetDetector()
-    except Exception as e:
-        logger.error(f"FAILED to initialize TalkNetDetector: {e}")
+        logger.info("TalkNetDetector initialised ✓")
+    except Exception as exc:
+        logger.error(f"TalkNetDetector init FAILED: {exc}")
         return
 
-    logger.info(f"Generating access token for room '{room_name}'...")
     token = (
         api.AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET)
         .with_identity("proxy-speaker-vad-detector")
         .with_name("TalkNet Agent")
-        .with_grants(
-            api.VideoGrants(
-                room_join=True,
-                room=room_name,
-            )
-        )
+        .with_grants(api.VideoGrants(room_join=True, room=room_name))
         .to_jwt()
     )
 
     room = rtc.Room()
-    
+
     @room.on("track_subscribed")
-    def on_track_subscribed(track: rtc.Track, publication: rtc.TrackPublication, participant: rtc.RemoteParticipant):
+    def on_track_subscribed(
+        track:       rtc.Track,
+        publication: rtc.TrackPublication,
+        participant: rtc.RemoteParticipant,
+    ) -> None:
+        logger.info(
+            f"TRACK SUBSCRIBED | Participant={participant.identity} | Kind={track.kind}"
+            " (audio)" if track.kind == rtc.TrackKind.KIND_AUDIO else " (video)"
+        )
         if track.kind == rtc.TrackKind.KIND_AUDIO:
+            logger.info("AUDIO TRACK DETECTED")
             asyncio.create_task(handle_audio_track(room, track, participant))
         elif track.kind == rtc.TrackKind.KIND_VIDEO:
+            logger.info("VIDEO TRACK DETECTED")
             asyncio.create_task(handle_video_track(room, track, participant))
 
     @room.on("track_published")
-    def on_track_published(publication: rtc.TrackPublication, participant: rtc.RemoteParticipant):
-        logger.info(f"📡 Remote track published: {publication.sid} by '{participant.identity}' (Subscribed: {publication.subscribed})")
+    def on_track_published(
+        publication: rtc.TrackPublication,
+        participant: rtc.RemoteParticipant,
+    ) -> None:
+        logger.info(
+            f"📡 Track published: {publication.sid} by '{participant.identity}' "
+            f"(subscribed:{publication.subscribed})"
+        )
 
     @room.on("participant_connected")
-    def on_participant_connected(participant: rtc.RemoteParticipant):
-        logger.info(f"👥 Participant connected: '{participant.identity}'")
+    def on_participant_connected(participant: rtc.RemoteParticipant) -> None:
+        logger.info(f"👥 Joined: '{participant.identity}'")
 
     @room.on("participant_disconnected")
-    def on_participant_disconnected(participant: rtc.RemoteParticipant):
-        logger.info(f"👥 Participant disconnected: '{participant.identity}'")
+    def on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
+        logger.info(f"👥 Left:   '{participant.identity}'")
 
-    logger.info(f"Connecting to room at {LIVEKIT_URL}...")
+    logger.info(f"Connecting to {LIVEKIT_URL} …")
     try:
         await room.connect(LIVEKIT_URL, token)
-        logger.info(f"Successfully connected to room: {room.name}")
-        
-        # Handle already subscribed tracks upon entry
-        for remote_participant in room.remote_participants.values():
-            logger.info(f"🔍 Existing participant in room: '{remote_participant.identity}'")
-            for publication in remote_participant.tracks.values():
-                if publication.subscribed and publication.track:
-                    if publication.track.kind == rtc.TrackKind.KIND_AUDIO:
-                        asyncio.create_task(handle_audio_track(room, publication.track, remote_participant))
-                    elif publication.track.kind == rtc.TrackKind.KIND_VIDEO:
-                        asyncio.create_task(handle_video_track(room, publication.track, remote_participant))
+        logger.info(f"Connected to room: '{room.name}'")
 
-        # Keep running indefinitely
+        # Handle participants already in the room
+        for rp in room.remote_participants.values():
+            logger.info(f"🔍 Existing participant: '{rp.identity}'")
+            for pub in rp.track_publications.values():
+                if pub.subscribed and pub.track:
+                    if pub.track.kind == rtc.TrackKind.KIND_AUDIO:
+                        asyncio.create_task(handle_audio_track(room, pub.track, rp))
+                    elif pub.track.kind == rtc.TrackKind.KIND_VIDEO:
+                        asyncio.create_task(handle_video_track(room, pub.track, rp))
+
         while True:
             await asyncio.sleep(1)
-            
+
     except asyncio.CancelledError:
-        logger.info("Shutdown requested...")
-    except Exception as e:
-        logger.error(f"Error in TalkNet LiveAgent: {e}")
+        logger.info("Shutdown requested.")
+    except Exception as exc:
+        logger.error(f"Agent error: {exc}", exc_info=True)
     finally:
-        logger.info("Disconnecting from room...")
+        logger.info("Disconnecting …")
         await room.disconnect()
-        logger.info("Disconnected successfully.")
+        logger.info("Disconnected.")
+
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info("KeyboardInterrupt: exiting.")
+        logger.info("KeyboardInterrupt — exiting.")
         print()
